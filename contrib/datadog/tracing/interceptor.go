@@ -6,11 +6,9 @@ import (
 	"errors"
 	"fmt"
 	"hash/fnv"
-	"strconv"
 	"strings"
 
-	"gopkg.in/DataDog/dd-trace-go.v1/ddtrace"
-	"gopkg.in/DataDog/dd-trace-go.v1/ddtrace/tracer"
+	"github.com/DataDog/dd-trace-go/v2/ddtrace/tracer"
 
 	"go.temporal.io/sdk/interceptor"
 	"go.temporal.io/sdk/log"
@@ -28,16 +26,20 @@ type TracerOptions struct {
 	// DisableUpdateTracing can be set to disable update tracing.
 	DisableUpdateTracing bool
 
+	// AllowInvalidParentSpans will swallow errors if the parent span cannot be
+	// deserialized. This is useful during library migrations where headers may
+	// be in an unexpected format.
+	AllowInvalidParentSpans bool
+
 	// OnFinish sets finish options.
 	// If unset, this will use [tracer.WithError]
 	// in case [interceptor.TracerFinishSpanOptions.Error] is non-nil and not [workflow.IsContinueAsNewError].
 	OnFinish func(options *interceptor.TracerFinishSpanOptions) []tracer.FinishOption
 }
 
-// NewTracingInterceptor convenience method that wraps a NeTracer() with a tracing interceptor
+// NewTracingInterceptor convenience method that wraps NewTracer with a tracing interceptor.
 func NewTracingInterceptor(opts TracerOptions) interceptor.Interceptor {
 	return interceptor.NewTracingInterceptor(NewTracer(opts))
-
 }
 
 // NewTracer creates an interceptor for setting on client options
@@ -45,24 +47,14 @@ func NewTracingInterceptor(opts TracerOptions) interceptor.Interceptor {
 func NewTracer(opts TracerOptions) interceptor.Tracer {
 	if opts.OnFinish == nil {
 		opts.OnFinish = func(options *interceptor.TracerFinishSpanOptions) []tracer.FinishOption {
-			var finishOpts []tracer.FinishOption
-
 			if err := options.Error; err != nil && !workflow.IsContinueAsNewError(err) {
-				finishOpts = append(finishOpts, tracer.WithError(err))
+				return []tracer.FinishOption{tracer.WithError(err)}
 			}
-
-			return finishOpts
+			return nil
 		}
 	}
 
-	return &tracerImpl{
-		opts: TracerOptions{
-			DisableSignalTracing: opts.DisableSignalTracing,
-			DisableQueryTracing:  opts.DisableQueryTracing,
-			DisableUpdateTracing: opts.DisableUpdateTracing,
-			OnFinish:             opts.OnFinish,
-		},
-	}
+	return &tracerImpl{opts: opts}
 }
 
 type contextKey string
@@ -74,16 +66,17 @@ const (
 
 type tracerImpl struct {
 	interceptor.BaseTracer
-	// DisableSignalTracing can be set to disable signal tracing.
 	opts TracerOptions
 }
 
 func (t *tracerImpl) Options() interceptor.TracerOptions {
 	return interceptor.TracerOptions{
-		SpanContextKey:       activeSpanContextKey,
-		HeaderKey:            headerKey,
-		DisableSignalTracing: t.opts.DisableSignalTracing,
-		DisableQueryTracing:  t.opts.DisableQueryTracing,
+		SpanContextKey:          activeSpanContextKey,
+		HeaderKey:               headerKey,
+		DisableSignalTracing:    t.opts.DisableSignalTracing,
+		DisableQueryTracing:     t.opts.DisableQueryTracing,
+		DisableUpdateTracing:    t.opts.DisableUpdateTracing,
+		AllowInvalidParentSpans: t.opts.AllowInvalidParentSpans,
 	}
 }
 
@@ -98,12 +91,12 @@ func (t *tracerImpl) UnmarshalSpan(m map[string]string) (interceptor.TracerSpanR
 		}
 		return nil, err
 	}
-	return &tracerSpanCtx{ctx}, nil
+	return &tracerSpanCtx{spanCtx: ctx}, nil
 }
 
 func (t *tracerImpl) MarshalSpan(span interceptor.TracerSpan) (map[string]string, error) {
 	carrier := tracer.TextMapCarrier{}
-	if err := tracer.Inject(span.(*tracerSpan).Context(), carrier); err != nil {
+	if err := tracer.Inject(span.(*tracerSpan).span.Context(), carrier); err != nil {
 		return nil, err
 	}
 	return carrier, nil
@@ -114,25 +107,20 @@ func (t *tracerImpl) SpanFromContext(ctx context.Context) interceptor.TracerSpan
 	if !ok {
 		return nil
 	}
-	return &tracerSpan{OnFinish: t.opts.OnFinish, Span: span}
+	return &tracerSpan{onFinish: t.opts.OnFinish, span: span}
 }
 
 func (t *tracerImpl) ContextWithSpan(ctx context.Context, span interceptor.TracerSpan) context.Context {
-	return tracer.ContextWithSpan(ctx, span.(*tracerSpan).Span)
+	return tracer.ContextWithSpan(ctx, span.(*tracerSpan).span)
 }
 
 // SpanFromWorkflowContext extracts the DataDog Span object from the workflow context.
-func SpanFromWorkflowContext(ctx workflow.Context) (ddtrace.Span, bool) {
+func SpanFromWorkflowContext(ctx workflow.Context) (*tracer.Span, bool) {
 	val := ctx.Value(activeSpanContextKey)
-	if val == nil {
-		return tracer.SpanFromContext(nil)
-	}
-
 	if span, ok := val.(*tracerSpan); ok {
-		return span.Span, true
+		return span.span, true
 	}
-
-	return tracer.SpanFromContext(nil)
+	return nil, false
 }
 
 func genSpanID(idempotencyKey string) uint64 {
@@ -147,48 +135,40 @@ func (t *tracerImpl) StartSpan(options *interceptor.TracerStartSpanOptions) (int
 		tracer.ResourceName(options.Name),
 		tracer.StartTime(options.Time),
 	}
+
 	// Set a deterministic span ID for workflows which are long-running and cross process boundaries
 	if options.IdempotencyKey != "" {
 		startOpts = append(startOpts, tracer.WithSpanID(genSpanID(options.IdempotencyKey)))
 	}
 
-	// Add parent span to start options
-	var parent ddtrace.SpanContext
-	switch opParent := options.Parent.(type) {
-	case nil:
-	case *tracerSpan:
-		parent = opParent.Context()
-	case *tracerSpanCtx:
-		parent = opParent
-	default:
-		// This should be considered an error, because something unexpected is
-		// in the place where only a parent trace should be. In this case, we don't
-		// set up the parent, so we will be creating a new top-level span
-	}
-	if parent != nil {
-		// Convert the parent context into a full trace.
-		// This is required, otherwise the implementation of StartSpan()
-		// will NOT respect ChildOf().
-		// The runtime type of parentTrace will be tracer.spanContext (note the
-		// starting lowercase on "spanContext", that's an internal struct)
-		parentTrace, err := tracer.Extract(newSpanContextReader(parent))
-		if err != nil {
-			return nil, err
-		}
-		startOpts = append(startOpts, tracer.ChildOf(parentTrace))
-	}
-
 	// Add tags to start options
 	for k, v := range options.Tags {
-		// TODO when custom span support is added we might have to revisit this
 		// Display Temporal tags in a nested group in Datadog APM
-		tagKey := "temporal." + strings.TrimPrefix(k, "temporal")
-		startOpts = append(startOpts, tracer.Tag(tagKey, v))
+		startOpts = append(startOpts, tracer.Tag("temporal."+strings.TrimPrefix(k, "temporal"), v))
 	}
 
-	// Start and return span
-	s := tracer.StartSpan(t.SpanName(options), startOpts...)
-	return &tracerSpan{OnFinish: t.opts.OnFinish, Span: s}, nil
+	// Handle parent span based on its type
+	var span *tracer.Span
+	switch parent := options.Parent.(type) {
+	case *tracerSpan:
+		// Use StartChild for direct span parenting - the idiomatic v2 approach
+		span = parent.span.StartChild(t.SpanName(options), startOpts...)
+	case *tracerSpanCtx:
+		// For deserialized span contexts, use WithStartSpanConfig to set the parent
+		startOpts = append(startOpts, tracer.WithStartSpanConfig(&tracer.StartSpanConfig{
+			Parent: parent.spanCtx,
+		}))
+		span = tracer.StartSpan(t.SpanName(options), startOpts...)
+	case nil:
+		// No parent - start a new root span
+		span = tracer.StartSpan(t.SpanName(options), startOpts...)
+	default:
+		// Unexpected parent type - start a root span to avoid breaking.
+		// This maintains backwards compatibility with v1 behavior.
+		span = tracer.StartSpan(t.SpanName(options), startOpts...)
+	}
+
+	return &tracerSpan{onFinish: t.opts.OnFinish, span: span}, nil
 }
 
 func (t *tracerImpl) GetLogger(logger log.Logger, ref interceptor.TracerSpanRef) log.Logger {
@@ -201,62 +181,33 @@ func (t *tracerImpl) GetLogger(logger log.Logger, ref interceptor.TracerSpanRef)
 }
 
 func (t *tracerImpl) SpanName(options *interceptor.TracerStartSpanOptions) string {
-	return fmt.Sprintf("temporal.%s", options.Operation)
+	return "temporal." + options.Operation
 }
 
-func newSpanContextReader(parent ddtrace.SpanContext) spanContextReader {
-	carrier := map[string]string{
-		tracer.DefaultTraceIDHeader:  strconv.FormatUint(parent.TraceID(), 10),
-		tracer.DefaultParentIDHeader: strconv.FormatUint(parent.SpanID(), 10),
-	}
-
-	// attach baggage items
-	parent.ForeachBaggageItem(func(k, v string) bool {
-		carrier[tracer.DefaultBaggageHeaderPrefix+k] = v
-		return true
-	})
-
-	return spanContextReader{
-		keyMap: carrier,
-	}
-}
-
-type spanContextReader struct {
-	keyMap map[string]string
-}
-
-// ForeachKey implements tracer.TextMapReader
-func (r spanContextReader) ForeachKey(handler func(key string, value string) error) error {
-	for k, v := range r.keyMap {
-		if err := handler(k, v); err != nil {
-			return err
-		}
-	}
-	return nil
-}
-
+// tracerSpan wraps a Datadog span to implement interceptor.TracerSpan
 type tracerSpan struct {
-	ddtrace.Span
-	OnFinish func(options *interceptor.TracerFinishSpanOptions) []tracer.FinishOption
+	span     *tracer.Span
+	onFinish func(options *interceptor.TracerFinishSpanOptions) []tracer.FinishOption
 }
+
+// tracerSpanCtx wraps a Datadog span context for deserialized spans
 type tracerSpanCtx struct {
-	ddtrace.SpanContext
+	spanCtx *tracer.SpanContext
 }
 
 func (t *tracerSpan) SpanID() uint64 {
-	return t.Span.Context().SpanID()
+	return t.span.Context().SpanID()
 }
 
 func (t *tracerSpan) TraceID() uint64 {
-	return t.Span.Context().TraceID()
+	return t.span.Context().TraceIDLower()
 }
 
 func (t *tracerSpan) ForeachBaggageItem(handler func(k string, v string) bool) {
-	t.Span.Context().ForeachBaggageItem(handler)
+	t.span.Context().ForeachBaggageItem(handler)
 }
 
 func (t *tracerSpan) Finish(options *interceptor.TracerFinishSpanOptions) {
-	opts := t.OnFinish(options)
-
-	t.Span.Finish(opts...)
+	opts := t.onFinish(options)
+	t.span.Finish(opts...)
 }

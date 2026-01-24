@@ -5,9 +5,9 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/DataDog/dd-trace-go/v2/ddtrace/mocktracer"
+	"github.com/DataDog/dd-trace-go/v2/ddtrace/tracer"
 	"github.com/stretchr/testify/require"
-	"gopkg.in/DataDog/dd-trace-go.v1/ddtrace/mocktracer"
-	"gopkg.in/DataDog/dd-trace-go.v1/ddtrace/tracer"
 
 	"go.temporal.io/sdk/interceptor"
 	"go.temporal.io/sdk/internal/interceptortest"
@@ -29,7 +29,7 @@ func (t testTracer) FinishedSpans() []*interceptortest.SpanInfo {
 	return spanChildren(t.mt.FinishedSpans(), 0)
 }
 
-func spanChildren(spans []mocktracer.Span, parentId uint64) (ret []*interceptortest.SpanInfo) {
+func spanChildren(spans []*mocktracer.Span, parentId uint64) (ret []*interceptortest.SpanInfo) {
 	for _, s := range spans {
 		if s.ParentID() == parentId {
 			spanName := s.OperationName()
@@ -160,4 +160,88 @@ func Test_SpanFromWorkflowContext(t *testing.T) {
 	require.True(t, env.IsWorkflowCompleted())
 	testSpan := mt.FinishedSpans()[0]
 	require.Equal(t, "testValue", testSpan.Tag("testTag"))
+}
+
+func Test_Options(t *testing.T) {
+	impl := NewTracer(TracerOptions{
+		DisableSignalTracing:    true,
+		DisableQueryTracing:     true,
+		DisableUpdateTracing:    true,
+		AllowInvalidParentSpans: true,
+	})
+
+	opts := impl.Options()
+	require.True(t, opts.DisableSignalTracing)
+	require.True(t, opts.DisableQueryTracing)
+	require.True(t, opts.DisableUpdateTracing)
+	require.True(t, opts.AllowInvalidParentSpans)
+}
+
+func Test_StartSpan_UnknownParentType(t *testing.T) {
+	mt := mocktracer.Start()
+	defer mt.Stop()
+
+	impl := NewTracer(TracerOptions{})
+
+	// Create a span with an unknown parent type - should create a root span
+	// for backwards compatibility with v1 behavior
+	span, err := impl.StartSpan(&interceptor.TracerStartSpanOptions{
+		Parent:    "invalid-parent-type", // string is not a valid parent type
+		Operation: "test",
+		Name:      "test-span",
+	})
+
+	require.NoError(t, err)
+	require.NotNil(t, span)
+}
+
+func Test_UnmarshalSpan(t *testing.T) {
+	mt := mocktracer.Start()
+	defer mt.Stop()
+
+	impl := NewTracer(TracerOptions{})
+
+	t.Run("empty map returns nil without error", func(t *testing.T) {
+		span, err := impl.UnmarshalSpan(map[string]string{})
+		require.NoError(t, err)
+		require.Nil(t, span)
+	})
+
+	t.Run("valid span context is unmarshaled", func(t *testing.T) {
+		// Create a span and marshal it
+		rootSpan := tracer.StartSpan("test-root")
+		carrier := tracer.TextMapCarrier{}
+		err := tracer.Inject(rootSpan.Context(), carrier)
+		require.NoError(t, err)
+		rootSpan.Finish()
+
+		// Unmarshal it back
+		span, err := impl.UnmarshalSpan(carrier)
+		require.NoError(t, err)
+		require.NotNil(t, span)
+	})
+}
+
+func Test_MarshalSpan(t *testing.T) {
+	mt := mocktracer.Start()
+	defer mt.Stop()
+
+	impl := NewTracer(TracerOptions{})
+
+	// Create a span using StartSpan
+	span, err := impl.StartSpan(&interceptor.TracerStartSpanOptions{
+		Operation: "test",
+		Name:      "test-span",
+	})
+	require.NoError(t, err)
+
+	// Marshal it
+	carrier, err := impl.MarshalSpan(span)
+	require.NoError(t, err)
+	require.NotEmpty(t, carrier)
+
+	// Verify it can be unmarshaled
+	unmarshaledSpan, err := impl.UnmarshalSpan(carrier)
+	require.NoError(t, err)
+	require.NotNil(t, unmarshaledSpan)
 }
